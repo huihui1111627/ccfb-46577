@@ -1,0 +1,5 @@
+{
+  "entrypoint": ["./server"],
+  "shell_form": false,
+  "app": {"on_term": "graceful", "grace_ms": 2000, "workers": 3, "reaps": true}
+}

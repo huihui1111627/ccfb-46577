@@ -1,0 +1,4 @@
+{
+  "entrypoint": ["/bin/sh", "/start.sh"],
+  "app": {"on_term": "graceful", "grace_ms": 2000, "workers": 1, "reaps": false, "periodic_ms": 1000}
+}

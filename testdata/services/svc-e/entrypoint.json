@@ -1,0 +1,4 @@
+{
+  "entrypoint": ["tini", "--", "./server"],
+  "app": {"on_term": "graceful", "grace_ms": 2000, "workers": 2, "reaps": true}
+}

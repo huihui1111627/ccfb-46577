@@ -1,0 +1,4 @@
+{
+  "entrypoint": ["./server"],
+  "app": {"on_term": "ignore", "workers": 2}
+}

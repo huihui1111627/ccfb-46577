@@ -1,0 +1,6 @@
+{
+  "entrypoint": [],
+  "cmd": ["ulimit -n 65536; ./server"],
+  "shell_form": true,
+  "app": {"on_term": "graceful", "grace_ms": 2000, "workers": 2, "reaps": true}
+}

@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>容器进程树与信号仿真诊断</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", sans-serif; margin: 0; background: #0f1420; color: #dde3ee; }
+  header { padding: 14px 20px; background: #161d2e; border-bottom: 1px solid #2a3350; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; margin-right: 12px; }
+  select, button { background: #232c44; color: #dde3ee; border: 1px solid #3a4666; border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #2d3a5c; }
+  .tabs { display: flex; gap: 4px; padding: 8px 20px 0; background: #161d2e; }
+  .tab { padding: 7px 16px; border-radius: 6px 6px 0 0; cursor: pointer; font-size: 13px; background: transparent; border: none; color: #8b96b3; }
+  .tab.active { background: #0f1420; color: #fff; }
+  .panel { display: none; padding: 16px 20px; }
+  .panel.active { display: block; }
+  .flex { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  .card { background: #161d2e; border: 1px solid #2a3350; border-radius: 8px; padding: 14px; }
+  .card h3 { margin: 0 0 10px; font-size: 14px; color: #9fb0d8; }
+  #tree { background: #10182b; border-radius: 8px; }
+  #log { height: 420px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 12px; width: 560px; }
+  #log div { padding: 2px 4px; border-radius: 3px; }
+  #log .cur { background: #2a3a66; }
+  .t { color: #5f6b8c; margin-right: 6px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+  th, td { padding: 6px 10px; border-bottom: 1px solid #232c44; text-align: left; }
+  th { color: #9fb0d8; font-weight: 600; }
+  .bad { color: #ff7a7a; } .good { color: #6fe3a5; } .warn { color: #ffcf6e; }
+  .summary span { display: inline-block; margin: 3px 10px 3px 0; padding: 4px 10px; background: #1c2540; border-radius: 5px; font-size: 12.5px; }
+  .legend { font-size: 12px; color: #8b96b3; margin-top: 8px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 10px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<header>
+  <h1>容器进程树与信号仿真</h1>
+  <select id="scenario"></select>
+  <button id="play">▶ 推演停止过程</button>
+  <label style="font-size:12px;color:#8b96b3">速度
+    <select id="speed"><option value="2000">慢</option><option value="6000" selected>中</option><option value="20000">快</option></select>
+  </label>
+</header>
+<div class="tabs">
+  <button class="tab active" data-p="p1">停止推演</button>
+  <button class="tab" data-p="p2">语料评估</button>
+  <button class="tab" data-p="p3">批量诊断</button>
+</div>
+
+<div class="panel active" id="p1">
+  <div class="flex">
+    <div class="card">
+      <h3>进程树（信号传递动画）</h3>
+      <svg id="tree" width="640" height="440"></svg>
+      <div class="legend">
+        <span class="dot" style="background:#4caf50"></span>运行
+        <span class="dot" style="background:#ff9800"></span>优雅退出中
+        <span class="dot" style="background:#9c27b0"></span>僵尸
+        <span class="dot" style="background:#444"></span>已回收/强杀
+        <span class="dot" style="background:#ff5252"></span>信号被丢弃
+      </div>
+      <div class="card summary" id="result" style="margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <h3>事件时间线</h3>
+      <div id="log"></div>
+    </div>
+    <div class="card">
+      <h3>进程表随时间变化</h3>
+      <canvas id="chart" width="560" height="220"></canvas>
+    </div>
+  </div>
+</div>
+
+<div class="panel" id="p2">
+  <div class="card" style="margin-bottom:14px">
+    <h3>总体指标（仿真对照真实结果）</h3>
+    <div class="summary" id="evalSummary"></div>
+  </div>
+  <div class="card" style="margin-bottom:14px">
+    <h3>和“统一调长等待时间”对比</h3>
+    <table id="baselineTable"></table>
+  </div>
+  <div class="card" style="margin-bottom:14px">
+    <h3>逐场景对照</h3>
+    <table id="caseTable"></table>
+  </div>
+  <div class="card">
+    <h3>四种修复方案逐个场景的效果</h3>
+    <table id="fixTable"></table>
+  </div>
+</div>
+
+<div class="panel" id="p3">
+  <div class="card">
+    <h3>一批服务的入口诊断（testdata/services）</h3>
+    <table id="batchTable"></table>
+  </div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const COLORS = { running:'#4caf50', graceful:'#ff9800', zombie:'#9c27b0', dead:'#3a3f4d' };
+let current = null, timer = null;
+
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(x => x.classList.remove('active'));
+  t.classList.add('active');
+  $('#' + t.dataset.p).classList.add('active');
+});
+
+async function init() {
+  const list = await (await fetch('/api/scenarios')).json();
+  $('#scenario').innerHTML = list.map(s => `<option value="${s.name}">${s.name}｜${s.desc}</option>`).join('');
+  $('#play').onclick = () => run($('#scenario').value);
+  run(list[0].name);
+  loadEval(); loadBatch();
+}
+
+async function run(name) {
+  if (timer) { clearInterval(timer); timer = null; }
+  current = await (await fetch('/api/run?name=' + encodeURIComponent(name))).json();
+  renderStatic(current);
+  playback(current);
+}
+
+// ---------- 进程树 ----------
+const svgNS = 'http://www.w3.org/2000/svg';
+function el(tag, attrs) {
+  const e = document.createElementNS(svgNS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+
+function layoutTree(procs) {
+  // 按父链计算深度，每层均分
+  const byPid = {}; procs.forEach(p => byPid[p.pid] = p);
+  const depth = p => { let d = 0, cur = p; while (cur && cur.ppid && byPid[cur.ppid]) { cur = byPid[cur.ppid]; d++; } return d; };
+  const layers = {};
+  procs.forEach(p => { const d = depth(p); (layers[d] = layers[d] || []).push(p); });
+  const W = 640, H = 440;
+  Object.keys(layers).forEach(d => {
+    const row = layers[d];
+    row.forEach((p, i) => {
+      p.x = W * (i + 1) / (row.length + 1);
+      p.y = 60 + d * 90;
+    });
+  });
+}
+
+function renderStatic(r) {
+  // 从事件流重建进程清单
+  const procs = [], byPid = {};
+  r.log.forEach(e => {
+    if (e.type === 'spawn') {
+      const p = { pid: e.pid, ppid: e.to || 0, name: e.name, state: 'running' };
+      procs.push(p); byPid[e.pid] = p;
+    }
+  });
+  current.procs = procs; current.byPid = byPid;
+  layoutTree(procs);
+  drawTree();
+  // 日志
+  $('#log').innerHTML = r.log.map((e, i) =>
+    `<div id="log${i}"><span class="t">${String(e.t).padStart(7)}ms</span>${esc(e.msg)}</div>`).join('');
+  // 结论
+  const kill = r.sigkilled || (r.survivors && r.survivors.length);
+  $('#result').innerHTML =
+    `<span>停止耗时 <b>${(r.stop_duration/1000).toFixed(1)}s</b></span>` +
+    `<span class="${kill?'bad':'good'}">${kill?'✗ 被强杀/有进程没退干净':'✓ 干净退出'}</span>` +
+    (r.reached&&r.reached.length?`<span>收到SIGTERM：${r.reached.join('、')}</span>`:'') +
+    (r.ignored&&r.ignored.length?`<span class="warn">信号被丢弃：${r.ignored.join('、')}</span>`:'') +
+    (r.survivors&&r.survivors.length?`<span class="bad">强杀时没退：${r.survivors.join('、')}</span>`:'') +
+    `<span>峰值僵尸 ${r.max_zombies}</span>` +
+    (r.projected_fill_sec>0?`<span class="warn">预计 ${(r.projected_fill_sec/3600).toFixed(1)} 小时后撑满进程表</span>`:'');
+  drawChart(r);
+}
+
+function drawTree(signals) {
+  const svg = $('#tree'); svg.innerHTML = '';
+  const { procs, byPid } = current;
+  procs.forEach(p => {
+    if (p.ppid && byPid[p.ppid]) {
+      const par = byPid[p.ppid];
+      svg.appendChild(el('line', { x1: par.x, y1: par.y, x2: p.x, y2: p.y, stroke: '#2e3a5c', 'stroke-width': 1.5 }));
+    }
+  });
+  procs.forEach(p => {
+    const g = el('g', {});
+    g.appendChild(el('circle', { cx: p.x, cy: p.y, r: 16, fill: COLORS[p.state] || COLORS.running, id: 'node' + p.pid, stroke: p.pid===1?'#ffd54f':'none', 'stroke-width': 2 }));
+    const label = el('text', { x: p.x, y: p.y + 30, 'text-anchor': 'middle', fill: '#aab6d6', 'font-size': 11 });
+    label.textContent = `${p.name}(${p.pid})${p.pid===1?' ★':''}`;
+    g.appendChild(label);
+    svg.appendChild(g);
+  });
+  (signals || []).forEach(s => {
+    const from = s.from && byPid[s.from] ? byPid[s.from] : { x: 320, y: 10 };
+    const to = byPid[s.to]; if (!to) return;
+    const line = el('line', { x1: from.x, y1: from.y, x2: to.x, y2: to.y,
+      stroke: s.dropped ? '#ff5252' : '#4fc3f7', 'stroke-width': 2, 'stroke-dasharray': '6 4' });
+    svg.appendChild(line);
+    const dot = el('circle', { r: 5, fill: s.dropped ? '#ff5252' : '#4fc3f7' });
+    const anim = el('animateMotion', { dur: '0.6s', fill: 'freeze', path: `M${from.x},${from.y} L${to.x},${to.y}` });
+    dot.appendChild(anim); svg.appendChild(dot);
+    const txt = el('text', { x: (from.x+to.x)/2 + 8, y: (from.y+to.y)/2 - 6, fill: s.dropped?'#ff5252':'#4fc3f7', 'font-size': 11 });
+    txt.textContent = s.sig + (s.dropped ? ' ✕丢弃' : '');
+    svg.appendChild(txt);
+    setTimeout(() => { line.remove(); dot.remove(); txt.remove(); }, 2500);
+  });
+}
+
+function setState(pid, state) {
+  const p = current.byPid[pid]; if (!p) return;
+  p.state = state;
+  const node = document.getElementById('node' + pid);
+  if (node) node.setAttribute('fill', COLORS[state]);
+}
+
+function playback(r) {
+  const speed = +$('#speed').value; // 仿真 1 秒 = speed/1000 ms 现实时间... 反向：现实每ms推进 speed 仿真ms
+  const events = r.log;
+  let idx = 0, simT = 0, lastReal = null;
+  const maxT = events.length ? events[events.length-1].t + 500 : 0;
+  if (timer) clearInterval(timer);
+  timer = setInterval(() => {
+    const now = performance.now();
+    if (lastReal === null) lastReal = now;
+    simT += (now - lastReal) * (speed/1000);
+    lastReal = now;
+    const pendingSignals = [];
+    while (idx < events.length && events[idx].t <= simT) {
+      const e = events[idx];
+      applyEvent(e, pendingSignals);
+      highlightLog(idx);
+      idx++;
+    }
+    if (pendingSignals.length) drawTree(pendingSignals);
+    if (simT > maxT || idx >= events.length) { clearInterval(timer); timer = null; }
+  }, 60);
+}
+
+function applyEvent(e, pendingSignals) {
+  switch (e.type) {
+    case 'signal': pendingSignals.push({ from: e.from, to: e.to, sig: e.sig }); break;
+    case 'ignore':
+      pendingSignals.push({ from: e.from, to: e.pid, sig: e.sig || '', dropped: true });
+      flash(e.pid);
+      break;
+    case 'state': if (e.state) setState(e.pid, e.state); break;
+    case 'exit': setState(e.pid, 'zombie'); break;
+    case 'zombie': setState(e.pid, 'zombie'); break;
+    case 'reap': setState(e.pid, 'dead'); break;
+    case 'reparent': {
+      const p = current.byPid[e.pid]; if (p) { p.ppid = e.to; drawTree(); }
+      break;
+    }
+  }
+}
+
+function flash(pid) {
+  const node = document.getElementById('node' + pid);
+  if (!node) return;
+  node.setAttribute('stroke', '#ff5252'); node.setAttribute('stroke-width', 3);
+  setTimeout(() => { if (pid !== 1) { node.setAttribute('stroke', 'none'); } }, 1200);
+}
+
+let lastLogLine = null;
+function highlightLog(i) {
+  if (lastLogLine !== null) { const el0 = document.getElementById('log' + lastLogLine); if (el0) el0.classList.remove('cur'); }
+  const el1 = document.getElementById('log' + i);
+  if (el1) { el1.classList.add('cur'); el1.scrollIntoView({ block: 'nearest' }); }
+  lastLogLine = i;
+}
+
+// ---------- 进程表图表 ----------
+function drawChart(r) {
+  const c = $('#chart'), ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  const snaps = r.snaps; if (!snaps || !snaps.length) return;
+  const maxT = snaps[snaps.length-1].t || 1;
+  const maxV = Math.max(...snaps.map(s => s.total), 4);
+  const X = t => 40 + (c.width - 60) * t / maxT;
+  const Y = v => c.height - 25 - (c.height - 50) * v / maxV;
+  ctx.strokeStyle = '#2a3350'; ctx.fillStyle = '#8b96b3'; ctx.font = '10px sans-serif';
+  ctx.beginPath(); ctx.moveTo(40, 15); ctx.lineTo(40, c.height-25); ctx.lineTo(c.width-15, c.height-25); ctx.stroke();
+  ctx.fillText(maxV, 8, 20); ctx.fillText('0', 15, c.height-27);
+  ctx.fillText((maxT/1000).toFixed(0) + 's', c.width-35, c.height-10);
+  const series = [ ['running', '#4caf50'], ['graceful', '#ff9800'], ['zombie', '#9c27b0'] ];
+  series.forEach(([key, color]) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    snaps.forEach((s, i) => { const x = X(s.t), y = Y(s[key]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    ctx.stroke();
+  });
+  ctx.lineWidth = 1;
+  const legend = [['运行','#4caf50'],['优雅退出','#ff9800'],['僵尸','#9c27b0']];
+  legend.forEach(([n, col], i) => { ctx.fillStyle = col; ctx.fillText('■ ' + n, 50 + i*70, 15); });
+}
+
+// ---------- 评估 ----------
+async function loadEval() {
+  const r = await (await fetch('/api/eval')).json();
+  $('#evalSummary').innerHTML =
+    `<span>场景数 <b>${r.total}</b></span>` +
+    `<span>判断对上比例 <b class="${r.accuracy>=0.9?'good':'warn'}">${(r.accuracy*100).toFixed(0)}%</b>（${r.match_count}/${r.total}）</span>` +
+    `<span>平均退出时间 <b>${(r.avg_stop_ms/1000).toFixed(1)}s</b></span>` +
+    `<span>被强杀比例 <b class="bad">${(r.forced_ratio*100).toFixed(0)}%</b></span>` +
+    `<span>平均积累僵尸 <b>${r.avg_max_zombies.toFixed(1)}</b></span>`;
+  $('#baselineTable').innerHTML =
+    `<tr><th>做法</th><th>被强杀比例</th><th>平均退出时间</th><th>说明</th></tr>` +
+    `<tr><td>现状（等 30s）</td><td class="bad">${(r.forced_ratio*100).toFixed(0)}%</td><td>${(r.avg_stop_ms/1000).toFixed(1)}s</td><td>—</td></tr>` +
+    `<tr><td>统一调长到 ${r.baseline_wait_ms/1000}s</td><td class="warn">${(r.baseline_forced*100).toFixed(0)}%</td><td>${(r.baseline_avg_stop/1000).toFixed(1)}s</td><td>只救得了清理慢的；收不到/忽略信号的等多久都没用，还拖慢每次发版</td></tr>` +
+    `<tr><td>对症修复（仍等 30s）</td><td class="good">${(r.best_fix_forced*100).toFixed(0)}%</td><td>${(r.best_fix_avg_stop/1000).toFixed(1)}s</td><td>换入口 / 加 tini / 注册处理器 / 进程组信号</td></tr>`;
+  $('#caseTable').innerHTML =
+    `<tr><th></th><th>场景</th><th>强杀(仿真/真实)</th><th>退出时间(仿真/真实)</th><th>僵尸积累(仿真/真实)</th><th>峰值僵尸</th></tr>` +
+    r.cases.map(c => `<tr><td>${c.match?'<span class="good">✓</span>':'<span class="bad">✗</span>'}</td><td>${c.name}</td>` +
+      `<td>${yn(c.sim_forced)}/${yn(c.ref_forced)}</td><td>${(c.sim_stop_ms/1000).toFixed(1)}s/${(c.ref_stop_ms/1000).toFixed(1)}s</td>` +
+      `<td>${yn(c.sim_zombie_accum)}/${yn(c.ref_zombie_accum)}</td><td>${c.max_zombies}</td></tr>`).join('');
+  $('#fixTable').innerHTML =
+    `<tr><th>场景</th><th>修复</th><th>解决强杀</th><th>解决僵尸</th><th>新问题</th></tr>` +
+    r.fix_rows.map(f => `<tr><td>${f.scenario}</td><td>${f.fix}</td>` +
+      `<td>${f.solves_stop?'<span class="good">✓</span>':'<span class="bad">✗</span>'}</td>` +
+      `<td>${f.solves_zombies?'<span class="good">✓</span>':'<span class="bad">✗</span>'}</td>` +
+      `<td class="warn">${f.new_problem||''}</td></tr>`).join('');
+}
+const yn = b => b ? '<span class="bad">是</span>' : '<span class="good">否</span>';
+
+// ---------- 批量诊断 ----------
+async function loadBatch() {
+  const ds = await (await fetch('/api/batch')).json();
+  $('#batchTable').innerHTML =
+    `<tr><th>服务</th><th>强杀风险</th><th>孤儿/僵尸</th><th>原因</th></tr>` +
+    ds.map(d => `<tr><td>${d.service}</td>` +
+      `<td>${d.sigkill_risk?'<span class="bad">会被强杀</span>':'<span class="good">安全</span>'}</td>` +
+      `<td>${d.orphan_risk?'<span class="warn">会积累</span>':'<span class="good">干净</span>'}</td>` +
+      `<td>${d.reasons.map(esc).join('<br>')}</td></tr>`).join('');
+}
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+init();
+</script>
+</body>
+</html>
